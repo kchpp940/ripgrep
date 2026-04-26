@@ -14,6 +14,8 @@ mod binary;
 mod feature;
 // Tests for ripgrep's JSON format.
 mod json;
+// Performance regression benchmark tests (marked #[ignore]).
+mod perf;
 // Miscellaneous tests grouped in a haphazard manner. Try not to add more.
 mod misc;
 // Tests for ripgrep's multiline search support.
