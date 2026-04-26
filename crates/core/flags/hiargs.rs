@@ -401,11 +401,13 @@ impl HiArgs {
         }
     }
 
-    /// 使用 PCRE2 构建匹配器。
+    /// Build a matcher using PCRE2.
     ///
-    /// 如果构建匹配器时出现问题（例如正则表达式语法错误），则返回错误。
+    /// If there was a problem building the matcher (such as a regex syntax
+    /// error), then an error is returned.
     ///
-    /// 如果未启用 `pcre2` 功能，则这始终返回错误。
+    /// If the `pcre2` feature is not enabled then this always returns an
+    /// error.
     fn matcher_pcre2(&self) -> anyhow::Result<PatternMatcher> {
         #[cfg(feature = "pcre2")]
         {
@@ -422,9 +424,14 @@ impl HiArgs {
                     BoundaryMode::Word => builder.word(true),
                 };
             }
+            // For whatever reason, the JIT craps out during regex compilation with
+            // a "no more memory" error on 32 bit systems. So don't use it there.
             if cfg!(target_pointer_width = "64") {
                 builder
                     .jit_if_available(true)
+                    // The PCRE2 docs say that 32KB is the default, and that 1MB
+                    // should be big enough for anything. But let's crank it to
+                    // 10MB.
                     .max_jit_stack_size(Some(10 * (1 << 20)));
             }
             if !self.no_unicode {
@@ -447,9 +454,10 @@ impl HiArgs {
         }
     }
 
-    /// 使用 Rust 的正则表达式引擎构建匹配器。
+    /// Build a matcher using Rust's regex engine.
     ///
-    /// 如果构建匹配器时出现问题（例如正则表达式语法错误），则返回错误。
+    /// If there was a problem building the matcher (such as a regex syntax
+    /// error), then an error is returned.
     fn matcher_rust(&self) -> anyhow::Result<PatternMatcher> {
         let mut builder = grep::regex::RegexMatcherBuilder::new();
         builder
@@ -478,6 +486,11 @@ impl HiArgs {
             if self.crlf {
                 builder.crlf(true);
             }
+            // We don't need to set this in multiline mode since multiline
+            // matchers don't use optimizations related to line terminators.
+            // Moreover, a multiline regex used with --null-data should
+            // be allowed to match NUL bytes explicitly, which this would
+            // otherwise forbid.
             if self.null_data {
                 builder.line_terminator(Some(b'\x00'));
             }
@@ -545,25 +558,40 @@ impl HiArgs {
     ///
     /// This chooses which printer to build (JSON, summary or standard) based
     /// on the search mode given.
-    ///
-    /// 职责分离：
-    /// - 决策逻辑：`determine_output_route()` 纯函数（根据 `quiet` 和 `search_mode` 确定路由）
-    /// - 构建逻辑：此方法（根据路由决策构建实际的打印机）
     pub(crate) fn printer<W: termcolor::WriteColor>(
         &self,
         search_mode: SearchMode,
         wtr: W,
     ) -> Printer<W> {
-        match determine_output_route(self.quiet, search_mode) {
-            OutputRoute::Json => Printer::JSON(self.printer_json(wtr)),
-            OutputRoute::Standard => Printer::Standard(self.printer_standard(wtr)),
-            OutputRoute::Summary(kind) => {
-                Printer::Summary(self.printer_summary(wtr, kind))
+        let summary_kind = if self.quiet {
+            match search_mode {
+                SearchMode::FilesWithMatches
+                | SearchMode::Count
+                | SearchMode::CountMatches
+                | SearchMode::JSON
+                | SearchMode::Standard => SummaryKind::QuietWithMatch,
+                SearchMode::FilesWithoutMatch => {
+                    SummaryKind::QuietWithoutMatch
+                }
             }
-        }
+        } else {
+            match search_mode {
+                SearchMode::FilesWithMatches => SummaryKind::PathWithMatch,
+                SearchMode::FilesWithoutMatch => SummaryKind::PathWithoutMatch,
+                SearchMode::Count => SummaryKind::Count,
+                SearchMode::CountMatches => SummaryKind::CountMatches,
+                SearchMode::JSON => {
+                    return Printer::JSON(self.printer_json(wtr));
+                }
+                SearchMode::Standard => {
+                    return Printer::Standard(self.printer_standard(wtr));
+                }
+            }
+        };
+        Printer::Summary(self.printer_summary(wtr, summary_kind))
     }
 
-    /// 构建 JSON 打印机。
+    /// Builds a JSON printer.
     fn printer_json<W: std::io::Write>(
         &self,
         wtr: W,
@@ -575,7 +603,8 @@ impl HiArgs {
             .build(wtr)
     }
 
-    /// 构建"标准" grep 打印机，其中匹配项打印为纯文本行。
+    /// Builds a "standard" grep printer where matches are printed as plain
+    /// text lines.
     fn printer_standard<W: termcolor::WriteColor>(
         &self,
         wtr: W,
@@ -605,13 +634,19 @@ impl HiArgs {
             .separator_path(self.path_separator.clone())
             .stats(self.stats.is_some())
             .trim_ascii(self.trim);
+        // When doing multi-threaded searching, the buffer writer is
+        // responsible for writing separators since it is the only thing that
+        // knows whether something has been printed or not. But for the single
+        // threaded case, we don't use a buffer writer and thus can let the
+        // printer own this.
         if self.threads == 1 {
             builder.separator_search(self.file_separator.clone());
         }
         builder.build(wtr)
     }
 
-    /// 构建"摘要"打印机，其中搜索结果在逐个文件的基础上聚合。
+    /// Builds a "summary" printer where search results are aggregated on a
+    /// file-by-file basis.
     fn printer_summary<W: termcolor::WriteColor>(
         &self,
         wtr: W,
@@ -701,7 +736,7 @@ impl HiArgs {
             }
         }
         match self.encoding {
-            EncodingMode::Auto => {}
+            EncodingMode::Auto => {} // default for the searcher
             EncodingMode::Some(ref enc) => {
                 builder.encoding(Some(enc.clone()));
             }
@@ -765,9 +800,13 @@ impl HiArgs {
         };
         with_timestamps.sort_by(|(_, t1), (_, t2)| {
             let ordering = match (*t1, *t2) {
+                // Both have metadata, do the obvious thing.
                 (Some(t1), Some(t2)) => t1.cmp(&t2),
+                // Things that error should appear later (when ascending).
                 (Some(_), None) => Ordering::Less,
+                // Things that error should appear later (when ascending).
                 (None, Some(_)) => Ordering::Greater,
+                // When both error, we can't distinguish, so treat as equal.
                 (None, None) => Ordering::Equal,
             };
             if sort.reverse { ordering.reverse() } else { ordering }
@@ -865,6 +904,10 @@ impl HiArgs {
         if !self.no_ignore_dot {
             builder.add_custom_ignore_filename(".rgignore");
         }
+        // When we want to sort paths lexicographically in ascending order,
+        // then we can actually do this during directory traversal itself.
+        // Otherwise, sorting is done by collecting all paths, sorting them and
+        // then searching them.
         if let Some(ref sort) = self.sort {
             assert_eq!(1, self.threads, "sorting implies single threaded");
             if !sort.reverse && matches!(sort.kind, SortModeKind::Path) {
@@ -1433,196 +1476,5 @@ binary detection is enabled and matching a NUL byte is impossible.",
         )
     } else {
         msg
-    }
-}
-
-// ============================================================================
-// OutputRoute - 输出模式路由逻辑
-// ============================================================================
-
-/// 输出路由决策
-///
-/// 根据 `quiet` 标志和 `SearchMode`，确定应该使用哪种打印机。
-/// 这是一个纯枚举，不依赖 `HiArgs` 的其他复杂状态。
-///
-/// 职责边界：
-/// - 决策逻辑：`determine_output_route()` 纯函数
-/// - 构建逻辑：`printer()`, `printer_json()`, `printer_standard()`, `printer_summary()`
-enum OutputRoute {
-    /// 使用 JSON 打印机（`--json` 标志）
-    Json,
-    /// 使用标准打印机（默认输出格式）
-    Standard,
-    /// 使用摘要打印机，带有指定的摘要类型
-    ///
-    /// 摘要类型包括：
-    /// - `QuietWithMatch`: 安静模式下找到匹配
-    /// - `QuietWithoutMatch`: 安静模式下未找到匹配
-    /// - `PathWithMatch`: 输出包含匹配的文件路径（`--files-with-matches`）
-    /// - `PathWithoutMatch`: 输出不包含匹配的文件路径（`--files-without-match`）
-    /// - `Count`: 输出每个文件的匹配行数（`--count`）
-    /// - `CountMatches`: 输出每个文件的匹配次数（`--count-matches`）
-    Summary(SummaryKind),
-}
-
-/// 根据 `quiet` 标志和 `SearchMode` 确定输出路由
-///
-/// # 边界说明
-///
-/// 这是一个**纯函数**，只依赖 `quiet: bool` 和 `search_mode: SearchMode`，
-/// 不依赖 `HiArgs` 的其他复杂状态。这使得：
-/// 1. 决策逻辑可以独立测试
-/// 2. 决策逻辑与构建逻辑（实际创建打印机）分离
-///
-/// # 参数
-///
-/// * `quiet` - 是否启用安静模式（`--quiet`/`-q` 标志）
-/// * `search_mode` - 搜索模式（由 CLI 标志确定，如 `--json`、`--count` 等）
-///
-/// # 返回值
-///
-/// 返回 `OutputRoute`，指示应该使用哪种打印机。
-///
-/// # 示例
-///
-/// ```rust,ignore
-/// // 默认模式：使用标准打印机
-/// assert!(matches!(determine_output_route(false, SearchMode::Standard), OutputRoute::Standard));
-///
-/// // JSON 模式：使用 JSON 打印机
-/// assert!(matches!(determine_output_route(false, SearchMode::JSON), OutputRoute::Json));
-///
-/// // 安静模式：返回摘要类型
-/// assert!(matches!(
-///     determine_output_route(true, SearchMode::Standard),
-///     OutputRoute::Summary(SummaryKind::QuietWithMatch)
-/// ));
-/// ```
-fn determine_output_route(
-    quiet: bool,
-    search_mode: SearchMode,
-) -> OutputRoute {
-    if quiet {
-        match search_mode {
-            SearchMode::FilesWithMatches
-            | SearchMode::Count
-            | SearchMode::CountMatches
-            | SearchMode::JSON
-            | SearchMode::Standard => {
-                OutputRoute::Summary(SummaryKind::QuietWithMatch)
-            }
-            SearchMode::FilesWithoutMatch => {
-                OutputRoute::Summary(SummaryKind::QuietWithoutMatch)
-            }
-        }
-    } else {
-        match search_mode {
-            SearchMode::JSON => OutputRoute::Json,
-            SearchMode::Standard => OutputRoute::Standard,
-            SearchMode::FilesWithMatches => {
-                OutputRoute::Summary(SummaryKind::PathWithMatch)
-            }
-            SearchMode::FilesWithoutMatch => {
-                OutputRoute::Summary(SummaryKind::PathWithoutMatch)
-            }
-            SearchMode::Count => OutputRoute::Summary(SummaryKind::Count),
-            SearchMode::CountMatches => {
-                OutputRoute::Summary(SummaryKind::CountMatches)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::flags::lowargs::SearchMode;
-
-    #[test]
-    fn test_determine_output_route_json() {
-        assert!(matches!(
-            determine_output_route(false, SearchMode::JSON),
-            OutputRoute::Json
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_standard() {
-        assert!(matches!(
-            determine_output_route(false, SearchMode::Standard),
-            OutputRoute::Standard
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_count() {
-        assert!(matches!(
-            determine_output_route(false, SearchMode::Count),
-            OutputRoute::Summary(SummaryKind::Count)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_count_matches() {
-        assert!(matches!(
-            determine_output_route(false, SearchMode::CountMatches),
-            OutputRoute::Summary(SummaryKind::CountMatches)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_files_with_matches() {
-        assert!(matches!(
-            determine_output_route(false, SearchMode::FilesWithMatches),
-            OutputRoute::Summary(SummaryKind::PathWithMatch)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_files_without_match() {
-        assert!(matches!(
-            determine_output_route(false, SearchMode::FilesWithoutMatch),
-            OutputRoute::Summary(SummaryKind::PathWithoutMatch)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_quiet_standard() {
-        assert!(matches!(
-            determine_output_route(true, SearchMode::Standard),
-            OutputRoute::Summary(SummaryKind::QuietWithMatch)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_quiet_json() {
-        assert!(matches!(
-            determine_output_route(true, SearchMode::JSON),
-            OutputRoute::Summary(SummaryKind::QuietWithMatch)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_quiet_count() {
-        assert!(matches!(
-            determine_output_route(true, SearchMode::Count),
-            OutputRoute::Summary(SummaryKind::QuietWithMatch)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_quiet_files_without_match() {
-        assert!(matches!(
-            determine_output_route(true, SearchMode::FilesWithoutMatch),
-            OutputRoute::Summary(SummaryKind::QuietWithoutMatch)
-        ));
-    }
-
-    #[test]
-    fn test_determine_output_route_quiet_files_with_matches() {
-        assert!(matches!(
-            determine_output_route(true, SearchMode::FilesWithMatches),
-            OutputRoute::Summary(SummaryKind::QuietWithMatch)
-        ));
     }
 }
