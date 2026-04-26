@@ -2,7 +2,11 @@
 The main entry point into ripgrep.
 */
 
-use std::{io::Write, process::ExitCode};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use ignore::WalkState;
 
@@ -116,6 +120,9 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let mut matched = false;
     let mut searched = false;
     let mut stats = args.stats();
+    let json_summary = args.json_summary() && stats.is_some();
+    let mut file_stats: Option<Vec<(PathBuf, grep::printer::Stats)>> =
+        if json_summary { Some(vec![]) } else { None };
     let mut searcher = args.search_worker(
         args.matcher()?,
         args.searcher()?,
@@ -136,6 +143,14 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         if let Some(ref mut stats) = stats {
             *stats += search_result.stats().unwrap();
         }
+        if let Some(ref mut file_stats) = file_stats {
+            if search_result.has_match() {
+                file_stats.push((
+                    haystack.path().to_path_buf(),
+                    search_result.stats().unwrap().clone(),
+                ));
+            }
+        }
         if matched && args.quit_after_match() {
             break;
         }
@@ -145,7 +160,14 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     }
     if let Some(ref stats) = stats {
         let wtr = searcher.printer().get_mut();
-        let _ = print_stats(mode, stats, started_at, wtr);
+        let _ = print_stats(
+            mode,
+            stats,
+            started_at,
+            json_summary,
+            file_stats.as_deref(),
+            wtr,
+        );
     }
     Ok(matched)
 }
@@ -164,6 +186,9 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let haystack_builder = args.haystack_builder();
     let bufwtr = args.buffer_writer();
     let stats = args.stats().map(std::sync::Mutex::new);
+    let json_summary = args.json_summary() && stats.is_some();
+    let file_stats: Option<std::sync::Mutex<Vec<(PathBuf, grep::printer::Stats)>>> =
+        if json_summary { Some(std::sync::Mutex::new(vec![])) } else { None };
     let matched = AtomicBool::new(false);
     let searched = AtomicBool::new(false);
 
@@ -175,6 +200,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     args.walk_builder()?.build_parallel().run(|| {
         let bufwtr = &bufwtr;
         let stats = &stats;
+        let file_stats = &file_stats;
         let matched = &matched;
         let searched = &searched;
         let haystack_builder = &haystack_builder;
@@ -201,6 +227,15 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                 let mut stats = locked_stats.lock().unwrap();
                 *stats += search_result.stats().unwrap();
             }
+            if let Some(ref locked_file_stats) = *file_stats {
+                if search_result.has_match() {
+                    let mut file_stats = locked_file_stats.lock().unwrap();
+                    file_stats.push((
+                        haystack.path().to_path_buf(),
+                        search_result.stats().unwrap().clone(),
+                    ));
+                }
+            }
             if let Err(err) = bufwtr.print(searcher.printer().get_mut()) {
                 // A broken pipe means graceful termination.
                 if err.kind() == std::io::ErrorKind::BrokenPipe {
@@ -221,8 +256,19 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     }
     if let Some(ref locked_stats) = stats {
         let stats = locked_stats.lock().unwrap();
+        let file_stats_ref =
+            file_stats.as_ref().map(|m| m.lock().unwrap());
+        let file_stats_deref =
+            file_stats_ref.as_ref().map(|v| v.as_slice());
         let mut wtr = searcher.printer().get_mut();
-        let _ = print_stats(mode, &stats, started_at, &mut wtr);
+        let _ = print_stats(
+            mode,
+            &stats,
+            started_at,
+            json_summary,
+            file_stats_deref,
+            &mut wtr,
+        );
         let _ = bufwtr.print(&mut wtr);
     }
     Ok(matched.load(Ordering::SeqCst))
@@ -419,12 +465,98 @@ fn eprint_nothing_searched() {
     );
 }
 
+/// Converts a file path to a JSON value, handling both UTF-8 and non-UTF-8 paths.
+///
+/// This mirrors the behavior of the `Data` type in `jsont.rs`:
+/// - If the path is valid UTF-8, it's serialized as `{"text": "..."}`
+/// - Otherwise, it's base64-encoded and serialized as `{"bytes": "..."}`
+fn path_to_json_value(path: &Path) -> serde_json::Value {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        match path.to_str() {
+            Some(text) => {
+                serde_json::json!({ "text": text })
+            }
+            None => {
+                let bytes = path.as_os_str().as_bytes();
+                let encoded = base64_standard(bytes);
+                serde_json::json!({ "bytes": encoded })
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Using lossy conversion means some paths won't round trip precisely,
+        // but it's not clear what we should actually do. Serde rejects
+        // non-UTF-8 paths, and OsStr's are serialized as a sequence of UTF-16
+        // code units on Windows. Neither seem appropriate for this use case,
+        // so we do the easy thing for now.
+        let text = path.to_string_lossy();
+        serde_json::json!({ "text": text })
+    }
+}
+
+/// Implements "standard" base64 encoding as described in RFC 3548[1].
+///
+/// This mirrors the implementation in `jsont.rs`.
+///
+/// [1]: https://tools.ietf.org/html/rfc3548#section-3
+fn base64_standard(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    let mut out = String::new();
+    let mut it = bytes.chunks_exact(3);
+    while let Some(chunk) = it.next() {
+        let group24 = (usize::from(chunk[0]) << 16)
+            | (usize::from(chunk[1]) << 8)
+            | usize::from(chunk[2]);
+        let index1 = (group24 >> 18) & 0b111_111;
+        let index2 = (group24 >> 12) & 0b111_111;
+        let index3 = (group24 >> 6) & 0b111_111;
+        let index4 = (group24 >> 0) & 0b111_111;
+        out.push(char::from(ALPHABET[index1]));
+        out.push(char::from(ALPHABET[index2]));
+        out.push(char::from(ALPHABET[index3]));
+        out.push(char::from(ALPHABET[index4]));
+    }
+    match it.remainder() {
+        &[] => {}
+        &[byte0] => {
+            let group8 = usize::from(byte0);
+            let index1 = (group8 >> 2) & 0b111_111;
+            let index2 = (group8 << 4) & 0b111_111;
+            out.push(char::from(ALPHABET[index1]));
+            out.push(char::from(ALPHABET[index2]));
+            out.push('=');
+            out.push('=');
+        }
+        &[byte0, byte1] => {
+            let group16 = (usize::from(byte0) << 8) | usize::from(byte1);
+            let index1 = (group16 >> 10) & 0b111_111;
+            let index2 = (group16 >> 4) & 0b111_111;
+            let index3 = (group16 << 2) & 0b111_111;
+            out.push(char::from(ALPHABET[index1]));
+            out.push(char::from(ALPHABET[index2]));
+            out.push(char::from(ALPHABET[index3]));
+            out.push('=');
+        }
+        _ => unreachable!("remainder must have length < 3"),
+    }
+    out
+}
+
 /// Prints the statistics given to the writer given.
 ///
 /// The search mode given determines whether the stats should be printed in
 /// a plain text format or in a JSON format.
 ///
 /// The `started` time should be the time at which ripgrep started working.
+///
+/// If `json_summary` is true and the mode is JSON, then `file_stats` (if
+/// provided) will be included in the summary message.
 ///
 /// If an error occurs while writing, then writing stops and the error is
 /// returned. Note that callers should probably ignore this errror, since
@@ -435,6 +567,8 @@ fn print_stats<W: Write>(
     mode: SearchMode,
     stats: &grep::printer::Stats,
     started: std::time::Instant,
+    json_summary: bool,
+    file_stats: Option<&[(PathBuf, grep::printer::Stats)]>,
     mut wtr: W,
 ) -> std::io::Result<()> {
     let elapsed = std::time::Instant::now().duration_since(started);
@@ -442,18 +576,53 @@ fn print_stats<W: Write>(
         // We specifically match the format laid out by the JSON printer in
         // the grep-printer crate. We simply "extend" it with the 'summary'
         // message type.
+        let elapsed_total = serde_json::json!({
+            "secs": elapsed.as_secs(),
+            "nanos": elapsed.subsec_nanos(),
+            "human": format!("{:0.6}s", elapsed.as_secs_f64()),
+        });
+
+        let summary_data: serde_json::Value = if json_summary {
+            // When --json-summary is enabled, use enhanced structure with totals + files
+            let totals = serde_json::json!({
+                "stats": stats,
+                "elapsed_total": elapsed_total,
+            });
+
+            let mut data = serde_json::Map::new();
+            data.insert("totals".to_string(), totals);
+
+            if let Some(file_stats) = file_stats {
+                let files: Vec<serde_json::Value> = file_stats
+                    .iter()
+                    .map(|(path, file_stats)| {
+                        serde_json::json!({
+                            "path": path_to_json_value(path),
+                            "matched_lines": file_stats.matched_lines(),
+                            "matches": file_stats.matches(),
+                        })
+                    })
+                    .collect();
+                data.insert(
+                    "files".to_string(),
+                    serde_json::Value::Array(files),
+                );
+            }
+
+            serde_json::Value::Object(data)
+        } else {
+            // Plain --json: keep original structure with stats and elapsed_total at top level
+            serde_json::json!({
+                "stats": stats,
+                "elapsed_total": elapsed_total,
+            })
+        };
+
         serde_json::to_writer(
             &mut wtr,
             &serde_json::json!({
                 "type": "summary",
-                "data": {
-                    "stats": stats,
-                    "elapsed_total": {
-                        "secs": elapsed.as_secs(),
-                        "nanos": elapsed.subsec_nanos(),
-                        "human": format!("{:0.6}s", elapsed.as_secs_f64()),
-                    },
-                }
+                "data": summary_data,
             }),
         )?;
         write!(wtr, "\n")

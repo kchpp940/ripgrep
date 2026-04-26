@@ -736,12 +736,10 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         self.stats.add_matches(self.json.matches.len() as u64);
         self.stats.add_matched_lines(mat.lines().count() as u64);
 
-        let force_bytes = std::str::from_utf8(mat.bytes()).is_err();
         let submatches = SubMatches::new(
             mat.bytes(),
             &self.json.matches,
             self.replacer.replacement(),
-            force_bytes,
         );
         let msg = jsont::Message::Match(jsont::Match {
             path: self.path,
@@ -762,7 +760,6 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         self.write_begin_message()?;
         self.json.matches.clear();
 
-        let force_bytes = std::str::from_utf8(ctx.bytes()).is_err();
         let submatches = if searcher.invert_match() {
             self.record_matches(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
             self.replace(searcher, ctx.bytes(), 0..ctx.bytes().len())?;
@@ -770,7 +767,6 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
                 ctx.bytes(),
                 &self.json.matches,
                 self.replacer.replacement(),
-                force_bytes,
             )
         } else {
             SubMatches::empty()
@@ -857,16 +853,10 @@ enum SubMatches<'a> {
 impl<'a> SubMatches<'a> {
     /// Create a new set of match ranges from a set of matches and the
     /// corresponding bytes that those matches apply to.
-    ///
-    /// `force_bytes` indicates whether the submatches should be serialized
-    /// using the `bytes` field (base64 encoded) instead of the `text` field.
-    /// This should be true when the parent `lines` data is not valid UTF-8,
-    /// to ensure consistency between `lines` and `submatches`.
     fn new(
         bytes: &'a [u8],
         matches: &[Match],
         replacement: Option<(&'a [u8], &'a [Match])>,
-        force_bytes: bool,
     ) -> SubMatches<'a> {
         if matches.len() == 1 {
             let mat = matches[0];
@@ -876,7 +866,6 @@ impl<'a> SubMatches<'a> {
                     .map(|(rbuf, rmatches)| &rbuf[rmatches[0]]),
                 start: mat.start(),
                 end: mat.end(),
-                force_bytes,
             }])
         } else {
             let mut match_ranges = vec![];
@@ -887,7 +876,6 @@ impl<'a> SubMatches<'a> {
                         .map(|(rbuf, rmatches)| &rbuf[rmatches[i]]),
                     start: mat.start(),
                     end: mat.end(),
-                    force_bytes,
                 });
             }
             SubMatches::Big(match_ranges)

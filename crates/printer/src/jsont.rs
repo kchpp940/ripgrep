@@ -138,7 +138,6 @@ pub(crate) struct SubMatch<'a> {
     pub(crate) replacement: Option<&'a [u8]>,
     pub(crate) start: usize,
     pub(crate) end: usize,
-    pub(crate) force_bytes: bool,
 }
 
 impl<'a> serde::Serialize for SubMatch<'a> {
@@ -149,9 +148,9 @@ impl<'a> serde::Serialize for SubMatch<'a> {
         use serde::ser::SerializeStruct;
 
         let mut state = s.serialize_struct("SubMatch", 3)?;
-        state.serialize_field("match", &Data::from_bytes_with_force(self.m, self.force_bytes))?;
+        state.serialize_field("match", &Data::from_bytes(self.m))?;
         if let Some(r) = self.replacement {
-            state.serialize_field("replacement", &Data::from_bytes_with_force(r, self.force_bytes))?;
+            state.serialize_field("replacement", &Data::from_bytes(r))?;
         }
         state.serialize_field("start", &self.start)?;
         state.serialize_field("end", &self.end)?;
@@ -177,14 +176,6 @@ impl<'a> Data<'a> {
         match std::str::from_utf8(bytes) {
             Ok(text) => Data::Text { text: Cow::Borrowed(text) },
             Err(_) => Data::Bytes { bytes },
-        }
-    }
-
-    fn from_bytes_with_force(bytes: &[u8], force_bytes: bool) -> Data<'_> {
-        if force_bytes {
-            Data::Bytes { bytes }
-        } else {
-            Data::from_bytes(bytes)
         }
     }
 

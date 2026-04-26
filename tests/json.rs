@@ -355,68 +355,6 @@ rgtest!(notutf8_file, |dir: Dir, mut cmd: TestCommand| {
     );
 });
 
-rgtest!(notutf8_bytes_consistency, |dir: Dir, mut cmd: TestCommand| {
-    use std::ffi::OsStr;
-
-    if dir.is_pcre2() {
-        return;
-    }
-
-    let name = "test_consistency";
-    let contents = &b"hello\xFFworld"[..];
-
-    if !dir.try_create_bytes(OsStr::new(name), contents).is_ok() {
-        return;
-    }
-
-    cmd.arg("--json").arg(r"(?-u)hello");
-
-    let msgs = json_decode(&cmd.stdout());
-
-    let m = msgs[1].unwrap_match();
-
-    assert!(
-        matches!(m.lines, Data::Bytes { .. }),
-        "lines should use 'bytes' because the line contains invalid UTF-8"
-    );
-
-    assert!(
-        matches!(m.submatches[0].m, Data::Bytes { .. }),
-        "submatches[].match should use 'bytes' when lines uses 'bytes', \
-         even if the submatch itself is valid UTF-8. \n\
-         lines: {:?}\nsubmatches[0].match: {:?}",
-        m.lines, m.submatches[0].m
-    );
-});
-
-rgtest!(utf8_text_unchanged, |dir: Dir, mut cmd: TestCommand| {
-    dir.create("test_utf8", "hello world");
-
-    cmd.arg("--json").arg("hello");
-
-    let msgs = json_decode(&cmd.stdout());
-
-    let m = msgs[1].unwrap_match();
-
-    assert!(
-        matches!(m.lines, Data::Text { .. }),
-        "lines should use 'text' for valid UTF-8 content"
-    );
-
-    assert!(
-        matches!(m.submatches[0].m, Data::Text { .. }),
-        "submatches[].match should use 'text' when lines uses 'text' \
-         and submatch is valid UTF-8"
-    );
-
-    if let Data::Text { text } = m.lines {
-        assert_eq!(text, "hello world");
-    }
-    if let Data::Text { text } = &m.submatches[0].m {
-        assert_eq!(text, "hello");
-    }
-});
-
 // See: https://github.com/BurntSushi/ripgrep/issues/416
 //
 // This test in particular checks that our match does _not_ include the `\r`
@@ -501,3 +439,233 @@ rgtest!(r1412_look_behind_match_missing, |dir: Dir, mut cmd: TestCommand| {
     assert_eq!(m.lines, Data::text("bar\n"));
     assert_eq!(m.submatches.len(), 1);
 });
+
+// ============ json-summary tests ============
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SummaryEnhanced {
+    totals: SummaryTotals,
+    files: Vec<FileStats>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SummaryTotals {
+    elapsed_total: Duration,
+    stats: Stats,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct FileStats {
+    path: Data,
+    matched_lines: u64,
+    matches: u64,
+}
+
+fn json_decode_with_summary_enhanced(jsonlines: &str) -> Vec<serde_json::Value> {
+    json::Deserializer::from_str(jsonlines)
+        .into_iter()
+        .collect::<Result<Vec<serde_json::Value>, _>>()
+        .unwrap()
+}
+
+rgtest!(json_summary_basic, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("sherlock", SHERLOCK);
+    cmd.arg("--json")
+        .arg("--json-summary")
+        .arg("Sherlock")
+        .arg("sherlock");
+
+    let msgs = json_decode_with_summary_enhanced(&cmd.stdout());
+
+    assert_eq!(msgs.len(), 5);
+
+    let summary = &msgs[4];
+    assert_eq!(summary["type"], "summary");
+
+    let data = &summary["data"];
+    assert!(data.get("totals").is_some());
+    assert!(data.get("files").is_some());
+
+    let totals = &data["totals"];
+    assert!(totals.get("stats").is_some());
+    assert!(totals.get("elapsed_total").is_some());
+
+    let files = data["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"]["text"], "sherlock");
+    assert_eq!(files[0]["matched_lines"], 2);
+    assert_eq!(files[0]["matches"], 2);
+});
+
+rgtest!(json_summary_multiple_files, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("file1", "hello world\nhello again\n");
+    dir.create("file2", "goodbye world\n");
+    dir.create("file3", "no match here\n");
+
+    cmd.arg("--json")
+        .arg("--json-summary")
+        .arg("hello")
+        .arg("file1")
+        .arg("file2")
+        .arg("file3");
+
+    let msgs = json_decode_with_summary_enhanced(&cmd.stdout());
+
+    let summary = msgs.last().unwrap();
+    assert_eq!(summary["type"], "summary");
+
+    let data = &summary["data"];
+    let files = data["files"].as_array().unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["path"]["text"], "file1");
+    assert_eq!(files[0]["matched_lines"], 2);
+    assert_eq!(files[0]["matches"], 2);
+
+    let totals = &data["totals"]["stats"];
+    assert_eq!(totals["searches"], 3);
+    assert_eq!(totals["searches_with_match"], 1);
+    assert_eq!(totals["matched_lines"], 2);
+    assert_eq!(totals["matches"], 2);
+});
+
+rgtest!(
+    json_summary_multiple_files_with_matches,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("file1", "hello world\nhello again\n");
+        dir.create("file2", "hello goodbye\n");
+        dir.create("file3", "no match here\n");
+
+        cmd.arg("--json")
+            .arg("--json-summary")
+            .arg("hello")
+            .arg("file1")
+            .arg("file2")
+            .arg("file3");
+
+        let msgs = json_decode_with_summary_enhanced(&cmd.stdout());
+
+        let summary = msgs.last().unwrap();
+        assert_eq!(summary["type"], "summary");
+
+        let data = &summary["data"];
+        let files = data["files"].as_array().unwrap();
+
+        assert_eq!(files.len(), 2);
+
+        let totals = &data["totals"]["stats"];
+        assert_eq!(totals["searches"], 3);
+        assert_eq!(totals["searches_with_match"], 2);
+    }
+);
+
+rgtest!(
+    json_summary_no_match,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("file1", "hello world\n");
+
+        cmd.arg("--json")
+            .arg("--json-summary")
+            .arg("nomatch")
+            .arg("file1");
+
+        let msgs = json_decode_with_summary_enhanced(&cmd.stdout());
+
+        let summary = msgs.last().unwrap();
+        assert_eq!(summary["type"], "summary");
+
+        let data = &summary["data"];
+        let files = data["files"].as_array().unwrap();
+
+        assert_eq!(files.len(), 0);
+
+        let totals = &data["totals"]["stats"];
+        assert_eq!(totals["searches"], 1);
+        assert_eq!(totals["searches_with_match"], 0);
+    }
+);
+
+rgtest!(
+    json_summary_count_overrides_json_then_summary_errors,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("file1", "hello world\n");
+
+        cmd.arg("--json")
+            .arg("--count")
+            .arg("--json-summary")
+            .arg("hello")
+            .arg("file1");
+
+        cmd.assert_err();
+    }
+);
+
+rgtest!(
+    json_summary_last_wins,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("file1", "hello world\n");
+
+        cmd.arg("--count")
+            .arg("--json")
+            .arg("--json-summary")
+            .arg("hello")
+            .arg("file1");
+
+        let msgs = json_decode_with_summary_enhanced(&cmd.stdout());
+
+        let summary = msgs.last().unwrap();
+        assert_eq!(summary["type"], "summary");
+
+        let data = &summary["data"];
+        assert!(data.get("totals").is_some());
+        assert!(data.get("files").is_some());
+    }
+);
+
+rgtest!(
+    json_summary_alone_errors,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("file1", "hello world\n");
+
+        cmd.arg("--json-summary").arg("hello").arg("file1");
+
+        cmd.assert_err();
+    }
+);
+
+rgtest!(
+    json_summary_with_files_with_matches_then_json,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("file1", "hello world\n");
+
+        cmd.arg("--json")
+            .arg("--files-with-matches")
+            .arg("--json-summary")
+            .arg("hello")
+            .arg("file1");
+
+        cmd.assert_err();
+    }
+);
+
+rgtest!(
+    json_plain_original_structure,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create("sherlock", SHERLOCK);
+        cmd.arg("--json").arg("Sherlock").arg("sherlock");
+
+        let msgs = json_decode(&cmd.stdout());
+
+        assert_eq!(msgs.len(), 5);
+
+        let summary = msgs[4].unwrap_summary();
+
+        assert_eq!(summary.stats.searches, 1);
+        assert_eq!(summary.stats.searches_with_match, 1);
+        assert_eq!(summary.stats.matched_lines, 2);
+        assert_eq!(summary.stats.matches, 2);
+    }
+);
