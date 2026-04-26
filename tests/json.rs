@@ -355,6 +355,68 @@ rgtest!(notutf8_file, |dir: Dir, mut cmd: TestCommand| {
     );
 });
 
+rgtest!(notutf8_bytes_consistency, |dir: Dir, mut cmd: TestCommand| {
+    use std::ffi::OsStr;
+
+    if dir.is_pcre2() {
+        return;
+    }
+
+    let name = "test_consistency";
+    let contents = &b"hello\xFFworld"[..];
+
+    if !dir.try_create_bytes(OsStr::new(name), contents).is_ok() {
+        return;
+    }
+
+    cmd.arg("--json").arg(r"(?-u)hello");
+
+    let msgs = json_decode(&cmd.stdout());
+
+    let m = msgs[1].unwrap_match();
+
+    assert!(
+        matches!(m.lines, Data::Bytes { .. }),
+        "lines should use 'bytes' because the line contains invalid UTF-8"
+    );
+
+    assert!(
+        matches!(m.submatches[0].m, Data::Bytes { .. }),
+        "submatches[].match should use 'bytes' when lines uses 'bytes', \
+         even if the submatch itself is valid UTF-8. \n\
+         lines: {:?}\nsubmatches[0].match: {:?}",
+        m.lines, m.submatches[0].m
+    );
+});
+
+rgtest!(utf8_text_unchanged, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("test_utf8", "hello world");
+
+    cmd.arg("--json").arg("hello");
+
+    let msgs = json_decode(&cmd.stdout());
+
+    let m = msgs[1].unwrap_match();
+
+    assert!(
+        matches!(m.lines, Data::Text { .. }),
+        "lines should use 'text' for valid UTF-8 content"
+    );
+
+    assert!(
+        matches!(m.submatches[0].m, Data::Text { .. }),
+        "submatches[].match should use 'text' when lines uses 'text' \
+         and submatch is valid UTF-8"
+    );
+
+    if let Data::Text { text } = m.lines {
+        assert_eq!(text, "hello world");
+    }
+    if let Data::Text { text } = &m.submatches[0].m {
+        assert_eq!(text, "hello");
+    }
+});
+
 // See: https://github.com/BurntSushi/ripgrep/issues/416
 //
 // This test in particular checks that our match does _not_ include the `\r`
