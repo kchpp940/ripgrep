@@ -100,7 +100,6 @@ pub(crate) struct LowArgs {
     pub(crate) search_zip: bool,
     pub(crate) sort: Option<SortMode>,
     pub(crate) stats: bool,
-    pub(crate) json_summary: bool,
     pub(crate) stop_on_nonmatch: bool,
     pub(crate) threads: Option<usize>,
     pub(crate) trim: bool,

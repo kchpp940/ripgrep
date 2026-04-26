@@ -97,7 +97,6 @@ pub(crate) struct HiArgs {
     search_zip: bool,
     sort: Option<SortMode>,
     stats: Option<grep::printer::Stats>,
-    json_summary: bool,
     stop_on_nonmatch: bool,
     threads: usize,
     trim: bool,
@@ -115,10 +114,6 @@ impl HiArgs {
         // Callers should not be trying to convert low-level arguments when
         // a short-circuiting special mode is present.
         assert_eq!(None, low.special, "special mode demands short-circuiting");
-        // --json-summary can only be used with --json
-        if low.json_summary && !matches!(low.mode, Mode::Search(SearchMode::JSON)) {
-            anyhow::bail!("--json-summary can only be used with --json");
-        }
         // If the sorting mode isn't supported, then we bail loudly. I'm not
         // sure if this is the right thing to do. We could silently "not sort"
         // as well. If we wanted to go that route, then we could just set
@@ -317,7 +312,6 @@ impl HiArgs {
             search_zip: low.search_zip,
             sort: low.sort,
             stats,
-            json_summary: low.json_summary,
             stop_on_nonmatch: low.stop_on_nonmatch,
             threads,
             trim: low.trim,
@@ -827,14 +821,6 @@ impl HiArgs {
     /// not request statistics.
     pub(crate) fn stats(&self) -> Option<grep::printer::Stats> {
         self.stats.clone()
-    }
-
-    /// Returns whether the user requested enhanced JSON summary with per-file
-    /// statistics.
-    ///
-    /// This only has an effect when combined with `--json`.
-    pub(crate) fn json_summary(&self) -> bool {
-        self.json_summary
     }
 
     /// Returns a color-enabled writer for stdout.

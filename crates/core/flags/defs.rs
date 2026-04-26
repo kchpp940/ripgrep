@@ -86,7 +86,6 @@ pub(super) const FLAGS: &[&dyn Flag] = &[
     &IncludeZero,
     &InvertMatch,
     &JSON,
-    &JSONSummary,
     &LineBuffered,
     &LineNumber,
     &LineNumberNo,
@@ -3531,59 +3530,6 @@ fn test_json() {
 
     let args = parse_low_raw(["--json", "-l", "--no-json"]).unwrap();
     assert_eq!(Mode::Search(SearchMode::FilesWithMatches), args.mode);
-}
-
-/// --json-summary
-#[derive(Debug)]
-struct JSONSummary;
-
-impl Flag for JSONSummary {
-    fn is_switch(&self) -> bool {
-        true
-    }
-    fn name_long(&self) -> &'static str {
-        "json-summary"
-    }
-    fn name_negated(&self) -> Option<&'static str> {
-        Some("no-json-summary")
-    }
-    fn doc_category(&self) -> Category {
-        Category::OutputModes
-    }
-    fn doc_short(&self) -> &'static str {
-        r"Include per-file statistics in the final JSON summary message."
-    }
-    fn doc_long(&self) -> &'static str {
-        r"
-When used with \flag{json}, this flag causes the final \fBsummary\fP message to
-include per-file statistics in addition to the aggregate statistics.
-.sp
-Specifically, the \fBsummary\fP message will include an additional \fBfiles\fP array,
-where each element contains the file path and its corresponding match statistics
-(matched lines, total matches, etc.).
-.sp
-This flag only has an effect when combined with \flag{json}. When used alone,
-it has no effect.
-"
-    }
-
-    fn update(&self, v: FlagValue, args: &mut LowArgs) -> anyhow::Result<()> {
-        args.json_summary = v.unwrap_switch();
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn test_json_summary() {
-    let args = parse_low_raw(None::<&str>).unwrap();
-    assert_eq!(false, args.json_summary);
-
-    let args = parse_low_raw(["--json-summary"]).unwrap();
-    assert_eq!(true, args.json_summary);
-
-    let args = parse_low_raw(["--json-summary", "--no-json-summary"]).unwrap();
-    assert_eq!(false, args.json_summary);
 }
 
 /// --line-buffered
